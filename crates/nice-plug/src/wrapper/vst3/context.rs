@@ -169,14 +169,15 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
         match &*self.inner.component_handler.borrow() {
             Some(handler) => match self.inner.param_ptr_to_hash.get(&param) {
                 Some(hash) => {
-                    // Only update the parameters manually if the host is not processing audio. If
-                    // the plugin is currently processing audio, the host will pass this change back
-                    // to the plugin in the audio callback. This also prevents the values from
-                    // changing in the middle of the process callback, which would be unsound.
-                    // FIXME: So this doesn't work for REAPER, because they just silently stop
-                    //        processing audio when you bypass the plugin. Great. We can add a time
-                    //        based heuristic to work around this in the meantime.
-                    if !self.inner.is_processing.load(Ordering::SeqCst) {
+                    // While the host processes audio, the edit is held until the next process
+                    // call, so a parameter never changes in the middle of one. The host may read
+                    // the value back before then and send what it read to the processor, as
+                    // Cubase does at the end of an edit: it reads the held edit.
+                    // FIXME: REAPER stops processing without `setProcessing(false)` when the
+                    //        plugin is bypassed, so an edit made then waits until it resumes.
+                    if self.inner.is_processing.load(Ordering::SeqCst) {
+                        self.inner.hold_edit(*hash, normalized);
+                    } else {
                         self.inner.set_normalized_value_by_hash(
                             *hash,
                             normalized,

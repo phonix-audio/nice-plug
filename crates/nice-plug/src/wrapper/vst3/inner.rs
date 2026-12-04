@@ -1,6 +1,7 @@
 use atomic_refcell::AtomicRefCell;
 use crossbeam::atomic::AtomicCell;
 use crossbeam::channel::{self, SendTimeoutError};
+use crossbeam::queue::ArrayQueue;
 use nice_plug_core::audio_setup::{AudioIOLayout, BufferConfig, ProcessMode};
 use nice_plug_core::context::gui::AsyncExecutor;
 use nice_plug_core::context::process::Transport;
@@ -143,7 +144,24 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
     /// having to add a setter function to the parameter (or even worse, have it be completely
     /// untyped).
     pub param_ptr_to_hash: HashMap<ParamPtr, u32>,
+    /// The index in [`param_hashes`][Self::param_hashes] of each parameter hash.
+    param_index_by_hash: HashMap<u32, usize>,
+
+    /// The edits the editor made while the host was processing, by index in
+    /// [`param_hashes`][Self::param_hashes], as the bits of a normalized value. A NaN holds no
+    /// edit.
+    ///
+    /// An edit is held until the start of the next process call, so a parameter never changes in
+    /// the middle of one. A host may read the value back before it passes the edit to the process
+    /// call, and send what it read to the processor, as Cubase does at the end of an edit:
+    /// `IEditController::getParamNormalized()` reports a held edit.
+    held_edits: Vec<AtomicU32>,
+    /// The indices in [`held_edits`][Self::held_edits] that hold an edit, each at most once.
+    held_edit_queue: ArrayQueue<usize>,
 }
+
+/// The bits of a held edit slot that holds no edit.
+const NO_HELD_EDIT: u32 = f32::NAN.to_bits();
 
 /// Tasks that can be sent from the plugin to be executed on the main thread in a non-blocking
 /// realtime-safe way (either a random thread or `IRunLoop` on Linux, the OS' message loop on
@@ -275,6 +293,12 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             .iter()
             .map(|(id, hash, _, _)| (id.clone(), *hash))
             .collect();
+        let param_index_by_hash = param_id_hashes_ptrs_groups
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, hash, _, _))| (*hash, idx))
+            .collect();
+        let num_params = param_id_hashes_ptrs_groups.len();
         let param_ptr_to_hash = param_id_hashes_ptrs_groups
             .into_iter()
             .map(|(_, hash, ptr, _)| (ptr, hash))
@@ -324,6 +348,12 @@ impl<P: Vst3Plugin> WrapperInner<P> {
             param_units,
             param_id_to_hash,
             param_ptr_to_hash,
+            param_index_by_hash,
+
+            held_edits: (0..num_params)
+                .map(|_| AtomicU32::new(NO_HELD_EDIT))
+                .collect(),
+            held_edit_queue: ArrayQueue::new(num_params.max(1)),
         });
 
         // FIXME: Right now this is safe, but if we are going to have a singleton main thread queue
@@ -481,6 +511,55 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                 kResultOk
             }
             _ => kInvalidArgument,
+        }
+    }
+
+    /// Holds an edit the editor made while the host is processing, until the next process call.
+    /// A newer edit of the same parameter replaces it.
+    pub fn hold_edit(&self, hash: u32, normalized_value: f32) {
+        if let Some(&idx) = self.param_index_by_hash.get(&hash) {
+            let held = self.held_edits[idx].swap(normalized_value.to_bits(), Ordering::AcqRel);
+            if held == NO_HELD_EDIT {
+                // The queue has a place for every parameter, and an index is queued only while its
+                // slot holds an edit.
+                let _ = self.held_edit_queue.push(idx);
+            }
+        }
+    }
+
+    /// The edit held for a parameter, if any.
+    pub fn held_edit(&self, hash: u32) -> Option<f32> {
+        let idx = *self.param_index_by_hash.get(&hash)?;
+        let held = self.held_edits[idx].load(Ordering::Acquire);
+        (held != NO_HELD_EDIT).then(|| f32::from_bits(held))
+    }
+
+    /// Applies the held edits to the plugin's parameters. A slot is cleared only after its value
+    /// is applied, so the host reads either the held edit or the parameter that took it.
+    pub fn apply_held_edits(&self, sample_rate: Option<f32>) {
+        while let Some(idx) = self.held_edit_queue.pop() {
+            let slot = &self.held_edits[idx];
+            let mut held = slot.load(Ordering::Acquire);
+            while held != NO_HELD_EDIT {
+                self.set_normalized_value_by_hash(
+                    self.param_hashes[idx],
+                    f32::from_bits(held),
+                    sample_rate,
+                );
+                match slot.compare_exchange(held, NO_HELD_EDIT, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break,
+                    // The editor made a newer edit meanwhile: it is applied in turn.
+                    Err(newer) => held = newer,
+                }
+            }
+        }
+    }
+
+    /// Drops the held edits: a restored state replaces them.
+    pub fn drop_held_edits(&self) {
+        for slot in &self.held_edits {
+            slot.store(NO_HELD_EDIT, Ordering::Release);
         }
     }
 

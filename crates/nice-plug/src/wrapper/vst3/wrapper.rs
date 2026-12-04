@@ -457,6 +457,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
 
         match unsafe { state::deserialize_json(&read_buffer) } {
             Some(mut state) => {
+                self.inner.drop_held_edits();
                 if self.inner.set_state_inner(&mut state) {
                     crate::nice_trace!("Loaded state ({} bytes)", read_buffer.len());
                     kResultOk
@@ -671,6 +672,10 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
     }
 
     unsafe fn get_param_normalized(&self, id: u32) -> f64 {
+        if let Some(held) = self.inner.held_edit(id) {
+            return held as f64;
+        }
+
         match self.inner.param_by_hash.get(&id) {
             Some(param_ptr) => unsafe { param_ptr.modulated_normalized_value() as f64 },
             _ => 0.5,
@@ -923,6 +928,15 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
         // Always reset the processing status when the plugin gets activated or deactivated
         self.inner.last_process_status.store(ProcessStatus::Normal);
         self.inner.is_processing.store(state, Ordering::SeqCst);
+        // An edit held for a process call that will not come is applied now.
+        if !state {
+            self.inner.apply_held_edits(
+                self.inner
+                    .current_buffer_config
+                    .load()
+                    .map(|c| c.sample_rate),
+            );
+        }
 
         // This function is also used to reset buffers on the plugin, so we should do the same
         // thing. We don't call `reset()` in `setup_processing()` for that same reason.
@@ -993,6 +1007,9 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
             {
                 is_param_flush = true;
             }
+
+            // The editor's edits come first: the host's changes in this call may follow them.
+            self.inner.apply_held_edits(Some(sample_rate));
 
             // If `P::SAMPLE_ACCURATE_AUTOMATION` is set, then we'll split up the audio buffer into
             // chunks whenever a parameter change occurs. To do that, we'll store all of those
